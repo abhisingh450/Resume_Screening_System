@@ -9,8 +9,6 @@ import plotly.express as px
 import mysql.connector
 import bcrypt
 import joblib
-
-# Optional: keep these imports as joblib sometimes requires the classes to be in scope during unpickling
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.compose import ColumnTransformer
@@ -140,6 +138,23 @@ CUSTOM_CSS = """
         font-size: 14px !important;
         font-weight: 500 !important;
     }
+
+    .val-err {
+        color: #E53E3E;
+        font-size: 12px;
+        margin-top: 2px;
+        margin-bottom: 8px;
+        display: block;
+        font-weight: 500;
+    }
+    .val-ok {
+        color: #38A169;
+        font-size: 12px;
+        margin-top: 2px;
+        margin-bottom: 8px;
+        display: block;
+        font-weight: 500;
+    }
 </style>
 """
 
@@ -152,7 +167,7 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 DB_CONFIG = {
     'host': 'localhost',
     'user': 'root',
-    'password': 'WJ28@krhps',  
+    'password': '',  #Put your mySQL password here  
     'database': 'resume_screener_db'
 }
 
@@ -226,7 +241,7 @@ def authenticate_user(login_identifier, password):
         conn.close()
 
 # -------------------------------------------------------------
-# 3. Load ML Model & PDF Extraction Engine
+# 3. Load ML Model, Skill Normalizer & PDF Extraction Engine
 # -------------------------------------------------------------
 @st.cache_resource
 def load_model_and_data():
@@ -234,6 +249,61 @@ def load_model_and_data():
     model = joblib.load('resume_model.pkl')
     df = pd.read_csv('resume_dataset.csv')
     return model, df
+
+#Mapping of variations & acronyms to correct skill forms
+SKILL_SYNONYMS = {
+    "oops": "oop",
+    "object oriented programming": "oop",
+    "object oriented concepts": "oop",
+    "object oriented": "oop",
+    "dsa": "data structures",
+    "ds": "data structures",
+    "data structure": "data structures",
+    "data structures and algorithms": "data structures",
+    "data structures & algorithms": "data structures",
+    "algorithms": "dsa",
+    "js": "javascript",
+    "ts": "typescript",
+    "py": "python",
+    "k8s": "kubernetes",
+    "ml": "machine learning",
+    "dl": "deep learning",
+    "nlp": "natural language processing",
+    "cv": "computer vision",
+    "ai": "artificial intelligence",
+    "postgres": "postgresql",
+    "mongo": "mongodb",
+    "powerbi": "power bi",
+    "pbi": "power bi",
+    "ms excel": "excel",
+    "microsoft excel": "excel",
+    "tf": "tensorflow",
+    "scikit learn": "scikit-learn",
+    "sklearn": "scikit-learn",
+    "reactjs": "react",
+    "react.js": "react",
+    "nodejs": "node",
+    "node.js": "node",
+    "expressjs": "express",
+    "express.js": "express",
+    "vuejs": "vue",
+    "vue.js": "vue",
+    "angularjs": "angular",
+    "aws cloud": "aws",
+    "amazon web services": "aws",
+    "gcp cloud": "gcp",
+    "google cloud platform": "gcp",
+    "google cloud": "gcp",
+    "ms azure": "azure",
+    "microsoft azure": "azure",
+    "ci cd": "ci/cd",
+    "cicd": "ci/cd",
+    "continuous integration": "ci/cd",
+    "pen testing": "penetration testing",
+    "pentesting": "penetration testing",
+    "cpp" : "c++",
+    "c plus plus" : "c++"
+}
 
 ROLE_SKILLS_MAP = {
     "Software Engineer": ["c++", "java", "python", "oop", "dsa", "git", "sql", "data structures"],
@@ -246,6 +316,13 @@ ROLE_SKILLS_MAP = {
     "Cloud Engineer": ["aws", "azure", "gcp", "cloud", "terraform", "networking", "iam", "vpc"],
     "Cybersecurity Analyst": ["networking", "cybersecurity", "firewalls", "penetration testing", "siem", "wireshark", "security"]
 }
+
+def normalize_skill(skill_str):
+    """Cleans and standardizes acronyms/synonyms to base skill strings."""
+    cleaned = skill_str.strip().lower()
+    cleaned = re.sub(r'[\._]', ' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return SKILL_SYNONYMS.get(cleaned, cleaned)
 
 def extract_text_from_pdf(file):
     try:
@@ -292,13 +369,29 @@ def parse_project_count(raw_text):
     return max(len(matches), 1)
 
 def calculate_skill_match(cleaned_text, target_role, custom_skills_str):
-    expected_skills = ROLE_SKILLS_MAP.get(target_role, [])
+    expected_skills = [normalize_skill(s) for s in ROLE_SKILLS_MAP.get(target_role, [])]
     if custom_skills_str.strip():
-        user_skills = [s.strip().lower() for s in custom_skills_str.split(',') if s.strip()]
+        user_skills = [normalize_skill(s) for s in custom_skills_str.split(',') if s.strip()]
         expected_skills = list(set(expected_skills + user_skills))
+    
     if not expected_skills:
         return 50.0
-    matched_count = sum(1 for skill in expected_skills if re.search(r'\b' + re.escape(skill) + r'\b', cleaned_text))
+    
+    # Invert synonym map for bi-directional resume matching
+    matched_count = 0
+    for skill in expected_skills:
+        pattern_candidates = {skill}
+        for syn, canonical in SKILL_SYNONYMS.items():
+            if canonical == skill or syn == skill:
+                pattern_candidates.add(syn)
+                pattern_candidates.add(canonical)
+        
+        regex_patterns = [r'\b' + re.escape(cand) + r'\b' for cand in pattern_candidates]
+        combined_pattern = '|'.join(regex_patterns)
+        
+        if re.search(combined_pattern, cleaned_text):
+            matched_count += 1
+            
     return np.round((matched_count / len(expected_skills)) * 100, 1)
 
 # -------------------------------------------------------------
@@ -320,7 +413,7 @@ if st.session_state.user:
         st.session_state.last_activity = time.time()
 
 # -------------------------------------------------------------
-# 5. Auth Views (Login & Register - Centered & Cleaned)
+# 5. Auth Views (Login & Register - Centered with Live Validation)
 # -------------------------------------------------------------
 def render_login_page():
     st.markdown("<div style='height: 50px;'></div>", unsafe_allow_html=True)
@@ -362,21 +455,52 @@ def render_register_page():
     with c2:
         st.markdown("<h2 style='text-align: center;'><i class='fas fa-user-graduate'></i> Registration Page</h2>", unsafe_allow_html=True)
         
+        # 1. Full Name + Live Validation
         st.markdown("<span class='field-label'><i class='fas fa-user'></i> Full Name</span>", unsafe_allow_html=True)
         full_name = st.text_input("Full Name", label_visibility="collapsed", key="reg_name")
-        
+        if full_name:
+            if not re.match(r"^[A-Za-z\s]{2,}$", full_name):
+                st.markdown("<span class='val-err'>❌ Only letters & spaces allowed (min 2 chars).</span>", unsafe_allow_html=True)
+            else:
+                st.markdown("<span class='val-ok'>✔ Valid Name</span>", unsafe_allow_html=True)
+
+        # 2. Email + Live Validation
         st.markdown("<span class='field-label'><i class='fas fa-envelope'></i> Email Address</span>", unsafe_allow_html=True)
         email = st.text_input("Email Address", label_visibility="collapsed", key="reg_email")
-        
+        if email:
+            if not re.match(r"^[\w\.-]+@[\w\.-]+\.\w+$", email):
+                st.markdown("<span class='val-err'>❌ Invalid email format (e.g. user@domain.com).</span>", unsafe_allow_html=True)
+            else:
+                st.markdown("<span class='val-ok'>✔ Valid Email</span>", unsafe_allow_html=True)
+
+        # 3. Phone Number + Live Validation
         st.markdown("<span class='field-label'><i class='fas fa-phone'></i> Phone Number (10 digits)</span>", unsafe_allow_html=True)
         phone = st.text_input("Phone Number", label_visibility="collapsed", key="reg_phone")
-        
+        if phone:
+            if not re.match(r"^[6-9]\d{9}$", phone):
+                st.markdown("<span class='val-err'>❌ Must be 10 digits starting with 6, 7, 8, or 9.</span>", unsafe_allow_html=True)
+            else:
+                st.markdown("<span class='val-ok'>✔ Valid Indian Phone Number</span>", unsafe_allow_html=True)
+
+        # 4. Password + Live Validation
         st.markdown("<span class='field-label'><i class='fas fa-key'></i> Password</span>", unsafe_allow_html=True)
         password = st.text_input("Password", type="password", help="Min 8 chars, 1 uppercase, 1 lowercase, 1 digit, 1 special char", label_visibility="collapsed", key="reg_pwd")
-        
+        pwd_pattern = r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$"
+        if password:
+            if not re.match(pwd_pattern, password):
+                st.markdown("<span class='val-err'>❌ Requires ≥8 chars, 1 uppercase, 1 lowercase, 1 digit, 1 special char (@$!%*?&).</span>", unsafe_allow_html=True)
+            else:
+                st.markdown("<span class='val-ok'>✔ Strong Password</span>", unsafe_allow_html=True)
+
+        # 5. Confirm Password + Live Validation
         st.markdown("<span class='field-label'><i class='fas fa-lock'></i> Confirm Password</span>", unsafe_allow_html=True)
         confirm_password = st.text_input("Confirm Password", type="password", label_visibility="collapsed", key="reg_cpwd")
-        
+        if confirm_password:
+            if password != confirm_password:
+                st.markdown("<span class='val-err'>❌ Passwords do not match.</span>", unsafe_allow_html=True)
+            else:
+                st.markdown("<span class='val-ok'>✔ Passwords Match</span>", unsafe_allow_html=True)
+
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
         terms = st.checkbox("I agree to the Terms & Conditions")
 
@@ -447,7 +571,7 @@ st.sidebar.header("Target Requirements")
 
 role_options = sorted(training_df['Job Role'].unique().tolist())
 selected_job_role = st.sidebar.selectbox("Select Target Job Role:", role_options)
-custom_skills = st.sidebar.text_input("Custom Skills (Comma Separated):", placeholder="e.g. PyTorch, SQL, AWS")
+custom_skills = st.sidebar.text_input("Custom Skills (Comma Separated):", placeholder="e.g. oops, PyTorch, SQL, AWS")
 min_experience = st.sidebar.slider("Minimum Experience (Years):", 0, 15, 2)
 min_skill_threshold = st.sidebar.slider("Minimum Skill Match Threshold (%):", 10, 100, 50)
 
